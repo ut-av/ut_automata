@@ -156,6 +156,9 @@ class VESCCalibrator(Node):
         else:
             self.get_logger().warn(f"No max_steering_angle found in car.lua or vesc.lua, using default: {self.max_steering_angle:.4f} rad")
         
+        self.steering_curve_xm, self.steering_curve_ym = self.read_steering_curve()
+        self.speed_to_erpm_gain, self.speed_to_erpm_offset = self.read_speed_params()
+        
         # Calibration results
         self.results = {
             'steering_offset': None,
@@ -173,17 +176,74 @@ class VESCCalibrator(Node):
     def vesc_state_callback(self, msg):
         self.vesc_state = msg
         
+    def _bezier4(self, t, p0, p1, p2, p3, p4):
+        u = 1.0 - t
+        return (
+            (u**4) * p0
+            + 4.0 * (u**3) * t * p1
+            + 6.0 * (u**2) * (t**2) * p2
+            + 4.0 * u * (t**3) * p3
+            + (t**4) * p4
+        )
+
+    def _bezier4_prime(self, t, p0, p1, p2, p3, p4):
+        u = 1.0 - t
+        return (
+            4.0 * (u**3) * (p1 - p0)
+            + 12.0 * (u**2) * t * (p2 - p1)
+            + 12.0 * u * (t**2) * (p3 - p2)
+            + 4.0 * (t**3) * (p4 - p3)
+        )
+
+    def _joy_to_steering_angle(self, raw_axis_x):
+        """Map raw Joy axes[0] using the same Bezier4 curve as vesc_driver."""
+        x_target = max(-1.0, min(1.0, -raw_axis_x))
+        xm = getattr(self, 'steering_curve_xm', 0.8)
+        ym = getattr(self, 'steering_curve_ym', 0.1)
+        t = (x_target + 1.0) * 0.5
+        for _ in range(10):
+            x_val = self._bezier4(t, -1.0, -xm, 0.0, xm, 1.0)
+            err = x_val - x_target
+            if abs(err) < 1e-4:
+                break
+            dx_dt = self._bezier4_prime(t, -1.0, -xm, 0.0, xm, 1.0)
+            if abs(dx_dt) < 1e-6:
+                break
+            t = max(0.0, min(1.0, t - err / dx_dt))
+        steer_curved = self._bezier4(t, -1.0, -ym, 0.0, ym, 1.0)
+        max_steering_angle = getattr(self, 'max_steering_angle', 0.286)
+        return steer_curved * max_steering_angle
+
+    def _read_lua_float(self, key, default, car_config_path=None, vesc_config_path=None):
+        import re
+        for cfg in (car_config_path or DEFAULT_CAR_CONFIG, vesc_config_path or DEFAULT_VESC_CONFIG):
+            try:
+                with open(cfg, 'r') as f:
+                    match = re.search(rf'\b{re.escape(key)}\s*=\s*([-+]?\d*\.?\d+)', f.read())
+                    if match:
+                        return float(match.group(1))
+            except OSError:
+                continue
+        return default
+
+    def read_steering_curve(self):
+        return (
+            self._read_lua_float('steering_curve_xm', 0.8),
+            self._read_lua_float('steering_curve_ym', 0.1),
+        )
+
+    def read_speed_params(self):
+        return (
+            self._read_lua_float('speed_to_erpm_gain', 5356.0),
+            self._read_lua_float('speed_to_erpm_offset', 180.0),
+        )
+
     def joy_callback(self, msg):
         self.current_joy = msg
         
         # Record steering corrections during calibration
         if self.recording_corrections and len(msg.axes) > 0:
-            # Use left stick horizontal (axes[0]) for steering, same as vesc_driver
-            # Negative because that's how vesc_driver does it
-            steer_input = -msg.axes[0] if len(msg.axes) > 0 else 0.0
-            # Scale by max steering angle from config (default 0.286 rad)
-            max_steering_angle = getattr(self, 'max_steering_angle', 0.286)
-            steering_correction = steer_input * max_steering_angle
+            steering_correction = self._joy_to_steering_angle(msg.axes[0])
             self.steering_corrections.append(steering_correction)
             
     def send_drive_command(self, velocity, curvature):
@@ -631,21 +691,18 @@ class VESCCalibrator(Node):
             # Drive straight
             self.start_odom = self.get_position()
             start_time = time.time()
+            print("Driving forward at 0.5 m/s for 10 seconds")
             
             while time.time() - start_time < 10.0:
-                print(f"Driving forward at 0.5 m/s for 10 seconds")
-                # Get joystick steering input
+                # Get joystick steering input using the same Bezier curve as vesc_driver
                 steering_correction = 0.0
                 if self.current_joy is not None and len(self.current_joy.axes) > 0:
-                    # Use left stick horizontal (axes[0]) for steering
-                    steer_input = -self.current_joy.axes[0]
-                    # Scale by max steering angle from config
-                    steering_correction = steer_input * self.max_steering_angle
+                    steering_correction = self._joy_to_steering_angle(self.current_joy.axes[0])
                 
                 # Command forward with user's steering correction
-                # curvature = 1/turn_radius, for small angles: curvature ≈ steering_angle / wheelbase
+                # curvature = tan(steering_angle) / wheelbase
                 wheelbase = 0.324  # from vesc.lua
-                curvature = steering_correction / wheelbase if wheelbase > 0 else 0.0
+                curvature = math.tan(steering_correction) / wheelbase if wheelbase > 0 else 0.0
                 
                 self.send_drive_command(0.5, curvature)
                 rclpy.spin_once(self, timeout_sec=0.02)
@@ -801,9 +858,10 @@ class VESCCalibrator(Node):
             
             # Record starting position and yaw
             start_pos = self.get_position()
-            start_yaw = self.get_yaw()
+            prev_yaw = self.get_yaw() or 0.0
+            total_yaw = 0.0
             
-            # Drive in a circle until we complete ~360 degrees or 10 seconds
+            # Drive in a circle until we complete ~360 degrees or 15 seconds
             start_time = time.time()
             max_duration = 15.0
             
@@ -811,11 +869,17 @@ class VESCCalibrator(Node):
                 self.send_drive_command(1.0, curvature)
                 rclpy.spin_once(self, timeout_sec=0.02)
                 
-                # Check if we've completed the circle (yaw changed by ~2*pi)
+                # Unwrap incremental yaw so crossing +-pi never wraps or triggers early
                 current_yaw = self.get_yaw()
-                yaw_change = abs(current_yaw - start_yaw)
-                if yaw_change > 2 * math.pi * 0.9:  # 90% of full circle
-                    break
+                if current_yaw is not None:
+                    dyaw = math.atan2(
+                        math.sin(current_yaw - prev_yaw),
+                        math.cos(current_yaw - prev_yaw),
+                    )
+                    total_yaw += dyaw
+                    prev_yaw = current_yaw
+                    if abs(total_yaw) > 2 * math.pi * 0.9:  # 90% of full circle
+                        break
                     
             self.stop()
             
@@ -953,9 +1017,12 @@ class VESCCalibrator(Node):
                     print("✓ R1 detected! Starting speed ramp...")
                     break
         
-        # Start with low ERPM and gradually increase
+        # Start from a small positive velocity and ramp in ERPM-equivalent steps,
+        # publishing at 20 Hz so vesc_driver's 0.5 s command watchdog stays alive.
+        gain = max(1.0, getattr(self, 'speed_to_erpm_gain', 5356.0))
+        offset = getattr(self, 'speed_to_erpm_offset', 180.0)
         current_erpm = 100
-        erpm_step = 10  # Smaller steps for finer control
+        erpm_step = 10
         max_erpm = 500
         threshold_erpm = None
         
@@ -965,32 +1032,31 @@ class VESCCalibrator(Node):
         start_time = time.time()
         
         while current_erpm <= max_erpm:
-            # Check if R1 is still pressed
-            rclpy.spin_once(self, timeout_sec=0.02)
-            
-            if self.current_joy is None or len(self.current_joy.buttons) <= 5:
-                print("\n⚠️  Joystick not detected. Stopping test.")
+            test_speed = max(0.005, current_erpm / gain)
+            step_deadline = time.time() + 0.5
+            while time.time() < step_deadline:
+                rclpy.spin_once(self, timeout_sec=0.02)
+                if self.current_joy is None or len(self.current_joy.buttons) <= 5:
+                    print("\n⚠️  Joystick not detected. Stopping test.")
+                    current_erpm = max_erpm + 1
+                    break
+                if self.current_joy.buttons[5] == 0:  # R1 released
+                    # Report true total ERPM commanded by vesc_driver (gain * v + offset)
+                    threshold_erpm = int(round(gain * test_speed + offset))
+                    print(f"\n✓ R1 RELEASED! Captured speed offset at ERPM: {threshold_erpm}")
+                    break
+                self.send_drive_command(test_speed, 0.0)
+                time.sleep(0.05)
+
+            if threshold_erpm is not None or current_erpm > max_erpm:
                 break
-            
-            # If R1 is released, capture the current ERPM
-            if self.current_joy.buttons[5] == 0:  # R1 released
-                threshold_erpm = current_erpm
-                print(f"\n✓ R1 RELEASED! Captured speed offset at ERPM: {current_erpm}")
-                break
-            
-            # Display current ERPM every second
+
             elapsed = time.time() - start_time
-            if int(elapsed * 2) % 2 == 0:  # Print twice per second
-                print(f"  Current ERPM: {current_erpm} (Hold R1, release when car moves)", end='\r')
-            
-            # Apply motor command
-            # Scale speed command with current ERPM test value
-            test_speed = 0.1 * (current_erpm / 200.0)
-            self.send_drive_command(test_speed, 0.0)
-            
-            # Gradually increase ERPM
+            if int(elapsed * 2) % 2 == 0:
+                eff_erpm = int(round(gain * test_speed + offset))
+                print(f"  Current ERPM: ~{eff_erpm} (Hold R1, release when car moves)", end='\r')
+
             current_erpm += erpm_step
-            time.sleep(0.5)  # Wait 0.5 seconds between increments
         
         # Stop the car
         self.stop()
@@ -1110,14 +1176,14 @@ class VESCCalibrator(Node):
                 # Record RPM
                 if self.vesc_state is not None:
                     rpm_samples.append(self.vesc_state.state.speed)
-            
+
+            # Capture odometry distance over the driven interval BEFORE braking/coasting
+            distance_odom = self.get_distance_traveled()
+            actual_speed_odom = distance_odom / duration
+
             self.stop()
             time.sleep(0.5)
             rclpy.spin_once(self, timeout_sec=0.1)
-            
-            # Calculate distance from odometry
-            distance_odom = self.get_distance_traveled()
-            actual_speed_odom = distance_odom / duration
             
             # Get average RPM
             avg_rpm = np.mean(rpm_samples) if rpm_samples else 0

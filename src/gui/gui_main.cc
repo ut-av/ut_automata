@@ -78,7 +78,10 @@ std::atomic_int drive_mode_{0};
 std::atomic<float> throttle_{0.0f};
 std::atomic<float> steering_{0.0f};
 std::atomic_bool is_recording_{false};
-// Track last joystick message time for timeout detection
+// Track last message times for timeout detection
+std::atomic<std::chrono::steady_clock::time_point> last_vesc_time_{std::chrono::steady_clock::time_point{}};
+std::atomic<std::chrono::steady_clock::time_point> last_lidar_time_{std::chrono::steady_clock::time_point{}};
+std::atomic<std::chrono::steady_clock::time_point> last_drive_time_{std::chrono::steady_clock::time_point{}};
 std::atomic<std::chrono::steady_clock::time_point> last_joystick_time_{std::chrono::steady_clock::time_point{}};
 // Track last IMU message time for timeout detection
 std::atomic<std::chrono::steady_clock::time_point> last_imu_time_{std::chrono::steady_clock::time_point{}};
@@ -145,12 +148,14 @@ void StatusCallback(const CarStatusMsg::SharedPtr msg) {
   if (!run_.load() || main_window_ == nullptr || !rclcpp::ok()) return;
   drive_mode_.store(msg->status);
   battery_voltage_.store(msg->battery_voltage);
+  last_vesc_time_.store(std::chrono::steady_clock::now());
   vesc_okay_.store(true);
 }
 
 void LidarCallback(const LaserScan::SharedPtr /*msg*/) {
   std::lock_guard<std::mutex> lock(cleanup_mutex_);
   if (!run_.load() || !rclcpp::ok()) return;
+  last_lidar_time_.store(std::chrono::steady_clock::now());
   lidar_okay_.store(true);
 }
 
@@ -159,6 +164,7 @@ void DriveCallback(const AckermannCurvatureDriveMsg::SharedPtr msg) {
   if (!run_.load() || !rclcpp::ok()) return;
   throttle_.store(msg->velocity);
   steering_.store(msg->curvature);
+  last_drive_time_.store(std::chrono::steady_clock::now());
 }
 
 void CameraCallback(const Image::SharedPtr msg) {
@@ -254,7 +260,7 @@ void* RosThread(void* arg) {
   status_sub_ = ros_node_->create_subscription<CarStatusMsg>(
       "car_status", 10u, &StatusCallback);
   lidar_sub_ = ros_node_->create_subscription<LaserScan>(
-      "scan", 10u, &LidarCallback);
+      "scan", rclcpp::SensorDataQoS(), &LidarCallback);
   drive_sub_ = ros_node_->create_subscription<AckermannCurvatureDriveMsg>(
       "ackermann_curvature_drive", 10u, &DriveCallback);
   camera_sub_ = ros_node_->create_subscription<Image>(
@@ -271,13 +277,25 @@ void* RosThread(void* arg) {
 
   RateLoop loop(5.0);
   while (rclcpp::ok() && run_.load()) {
-    throttle_.store(0.0f);
-    steering_.store(0.0f);
-    vesc_okay_.store(false);
-    lidar_okay_.store(false);
+    auto now = std::chrono::steady_clock::now();
+    auto is_stale = [&now](const auto& stamp, int timeout_ms) {
+      auto t = stamp.load();
+      if (t.time_since_epoch().count() == 0) return true;
+      return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count() > timeout_ms;
+    };
+
+    if (is_stale(last_drive_time_, 1000)) {
+      throttle_.store(0.0f);
+      steering_.store(0.0f);
+    }
+    if (is_stale(last_vesc_time_, 1000)) {
+      vesc_okay_.store(false);
+    }
+    if (is_stale(last_lidar_time_, 1000)) {
+      lidar_okay_.store(false);
+    }
     
     // Check joystick timeout - fail if no message received in the last 1 second
-    auto now = std::chrono::steady_clock::now();
     auto last_joystick = last_joystick_time_.load();
     if (last_joystick.time_since_epoch().count() == 0) {
       // No joystick message ever received

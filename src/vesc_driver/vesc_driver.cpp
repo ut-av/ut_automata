@@ -789,8 +789,13 @@ void VescDriver::sendDriveCommands() {
     printf("%7.2f %7.2f %.1f\u00b0\n",
            mux_drive_speed_, smooth_speed, mux_steering_angle_);
   }
-  const float erpm =
-      speed_to_erpm_gain_ * smooth_speed + speed_offset_trim_;
+  // Apply friction deadband compensation only when non-zero speed is commanded,
+  // matching the sign of velocity so zero speed causes no creep and reverse stays symmetric.
+  static const float kSpeedDeadband = 1e-3f;
+  const float erpm = (std::abs(smooth_speed) < kSpeedDeadband)
+                         ? 0.0f
+                         : (speed_to_erpm_gain_ * smooth_speed +
+                            std::copysign(speed_offset_trim_, smooth_speed));
 
   // calc steering angle (servo)
   const float servo = steering_to_servo_gain_ * mux_steering_angle_ +
@@ -807,7 +812,10 @@ void VescDriver::sendDriveCommands() {
                         / steering_to_servo_gain_;
   last_steering_angle_ = mux_steering_angle_;
 
-  const float clipped_speed = (erpm_clipped - speed_offset_trim_) / speed_to_erpm_gain_;
+  const float clipped_speed =
+      (std::abs(erpm_clipped) <= speed_offset_trim_)
+          ? 0.0f
+          : (erpm_clipped - std::copysign(speed_offset_trim_, erpm_clipped)) / speed_to_erpm_gain_;
   drive_pub_->publish(CalculateDriveCmd(clipped_speed, mux_steering_angle_));
 }
 
@@ -917,7 +925,10 @@ void VescDriver::updateOdometry(float rpm, float tachometer, float steering_angl
         static const float kStillSpeed = 0.05;         // m/s
         static const float kStillTurnRate = 0.035;     // rad/s (2 deg/s)
         static const float kOffsetTimeConstant = 10;   // s
-        const float wheel_speed = (rpm - speed_offset_trim_) / speed_to_erpm_gain_;
+        const float wheel_speed =
+            (std::abs(rpm) <= speed_offset_trim_)
+                ? 0.0f
+                : (rpm - std::copysign(speed_offset_trim_, rpm)) / speed_to_erpm_gain_;
         if (fabs(last_smooth_speed_) < 0.01 && fabs(wheel_speed) < kStillSpeed &&
             fabs(car_angular_velocity_z) < kStillTurnRate) {
           imu_yaw_offset_ += car_angular_velocity_z * del_t / kOffsetTimeConstant;
@@ -995,7 +1006,9 @@ void VescDriver::updateOdometry(float rpm, float tachometer, float steering_angl
   } else {
     // Standard odometry without EKF fusion
     // Calcuate linear velocity
-    lin_vel = (rpm - speed_offset_trim_) / speed_to_erpm_gain_;
+    lin_vel = (std::abs(rpm) <= speed_offset_trim_)
+                  ? 0.0f
+                  : (rpm - std::copysign(speed_offset_trim_, rpm)) / speed_to_erpm_gain_;
     // Clamp velocity to zero for minuscule values - a VESC drift issue.
     if (fabs(lin_vel) < 0.01) {
       lin_vel = 0.0;
@@ -1129,7 +1142,9 @@ void VescDriver::ackermannCurvatureCallback(
     const float rot_vel = effective_speed * cmd->curvature;
     
     if (!override_steer_active_) {
-        mux_steering_angle_ = CalculateSteeringAngle(effective_speed, rot_vel);
+        // Compute Ackermann steering directly from curvature so steering remains
+        // responsive even when commanded velocity is zero.
+        mux_steering_angle_ = std::atan(wheelbase_ * cmd->curvature);
     }
   }
 }
