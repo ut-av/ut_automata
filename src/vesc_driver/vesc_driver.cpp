@@ -1137,10 +1137,6 @@ void VescDriver::ackermannCurvatureCallback(
       mux_drive_speed_ = cmd->velocity;
     }
 
-    float effective_speed = mux_drive_speed_;
-    
-    const float rot_vel = effective_speed * cmd->curvature;
-    
     if (!override_steer_active_) {
         // Compute Ackermann steering directly from curvature so steering remains
         // responsive even when commanded velocity is zero.
