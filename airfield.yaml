@@ -33,6 +33,10 @@ dependencies:
 # ut_automata code, but the plan runs it in this container, so it must be
 # installed in the image. apt: ros-$ROS_DISTRO-camera-calibration.
 - camera_calibration
+# Python WebSocket/msgpack runtime for Tutorial 7 Cosmos VLA car client
+# (car_deploy/roboracer_chunk_buffered_client.py).
+- python3-websockets
+- python3-msgpack
 - rosidl_default_runtime
 - ament_cmake
 - rosidl_default_generators

@@ -82,6 +82,7 @@ std::atomic_bool is_recording_{false};
 std::atomic<std::chrono::steady_clock::time_point> last_vesc_time_{std::chrono::steady_clock::time_point{}};
 std::atomic<std::chrono::steady_clock::time_point> last_lidar_time_{std::chrono::steady_clock::time_point{}};
 std::atomic<std::chrono::steady_clock::time_point> last_drive_time_{std::chrono::steady_clock::time_point{}};
+std::atomic<std::chrono::steady_clock::time_point> last_auto_drive_time_{std::chrono::steady_clock::time_point{}};
 std::atomic<std::chrono::steady_clock::time_point> last_joystick_time_{std::chrono::steady_clock::time_point{}};
 // Track last IMU message time for timeout detection
 std::atomic<std::chrono::steady_clock::time_point> last_imu_time_{std::chrono::steady_clock::time_point{}};
@@ -162,9 +163,11 @@ void LidarCallback(const LaserScan::SharedPtr /*msg*/) {
 void DriveCallback(const AckermannCurvatureDriveMsg::SharedPtr msg) {
   std::lock_guard<std::mutex> lock(cleanup_mutex_);
   if (!run_.load() || !rclcpp::ok()) return;
+  const auto now = std::chrono::steady_clock::now();
   throttle_.store(msg->velocity);
   steering_.store(msg->curvature);
-  last_drive_time_.store(std::chrono::steady_clock::now());
+  last_drive_time_.store(now);
+  last_auto_drive_time_.store(now);
 }
 
 void CameraCallback(const Image::SharedPtr msg) {
@@ -187,14 +190,26 @@ void CameraCallback(const Image::SharedPtr msg) {
   }
 }
 
-// Joystick callback - marks joystick as okay when messages are received
+// Joystick callback - marks joystick as okay when messages are received and
+// surfaces manual drive input when autonomous drive is inactive
 void JoystickCallback(const Joy::SharedPtr msg) {
   std::lock_guard<std::mutex> lock(cleanup_mutex_);
   if (!run_.load() || !rclcpp::ok()) return;
 
+  const auto now = std::chrono::steady_clock::now();
   // Update the last joystick message timestamp
-  last_joystick_time_.store(std::chrono::steady_clock::now());
+  last_joystick_time_.store(now);
   joystick_okay_.store(true);
+
+  const auto last_auto = last_auto_drive_time_.load();
+  const bool autonomous_active =
+      (last_auto.time_since_epoch().count() != 0) &&
+      (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_auto).count() <= 500);
+  if (!autonomous_active && msg->buttons.size() > 4 && msg->axes.size() >= 5 && msg->buttons[4] == 1) {
+    throttle_.store(-msg->axes[4]);
+    steering_.store(-msg->axes[0]);
+    last_drive_time_.store(now);
+  }
 }
 
 // IMU callback - marks IMU as okay when messages are received
